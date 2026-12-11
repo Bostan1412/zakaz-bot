@@ -226,10 +226,18 @@ def parse_message(text: str, learned: dict | None = None, base: date | None = No
             if re.search(rf"\b{kw}", tail) and word not in note:
                 note = (note + "; " if note else "") + word
         check = any(not re.match(r"^(охл|зам|круп|свеж)", normalize(p_)) for p_ in note_parts if p_.strip())
+        alert = None
+        if key == "salmon":                     # лосось заказываем только охлаждённый
+            rest_notes = [p_.strip() for p_ in note_parts
+                          if p_.strip() and not re.search(r"зам|охл", normalize(p_))]
+            note = "; ".join(["охлаждённый"] + rest_notes)
+            if re.search(r"\bзам", normalize(line)):
+                check = True
+                alert = "⚠️ Эмиль написал «зам» — поставщику уходит «охлаждённый»"
         day = line_day if line_day is not None else section_day
         if key:
             result["items"].append({"key": key, "qty": qty, "unit": unit, "note": note, "line": line,
-                                    "check": check, "day": day})
+                                    "check": check, "day": day, "alert": alert})
         else:
             result["unknown"].append({"line": line, "qty": qty, "unit": unit, "note": note,
                                       "candidates": cands, "name": normalize(name), "day": day})
