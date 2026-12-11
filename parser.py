@@ -1,5 +1,6 @@
 """Разбор свободного текста заказа Эмиля на позиции."""
 import re
+from datetime import date, timedelta
 from difflib import SequenceMatcher
 
 from catalog import ITEMS, STOPWORDS
@@ -123,9 +124,48 @@ def fmt_qty(qty: float, unit: str) -> str:
 
 
 DATE_RE = re.compile(r"\b\d{1,2}[./]\d{1,2}(?:[./]\d{2,4})?\b")
+DATE_PARTS = re.compile(r"\b(\d{1,2})[./](\d{1,2})(?:[./](\d{2,4}))?\b")
+WEEKDAY_STEMS = [("понедельн", 0), ("вторник", 1), ("сред", 2), ("четверг", 3), ("пятниц", 4),
+                 ("суббот", 5), ("воскресен", 6)]
 
 
-def parse_message(text: str, learned: dict | None = None) -> dict:
+def detect_day(line: str, base: date | None):
+    """Какой день упомянут в строке.
+
+    None — день не назван (значит, как обычно: завтра);
+    "YYYY-MM-DD" — конкретная дата; "?" — названо несколько дней или не понять.
+    """
+    words = normalize(line).split()
+    found = set()
+    for m in DATE_PARTS.finditer(line):
+        d, mth, y = int(m.group(1)), int(m.group(2)), m.group(3)
+        if not (1 <= d <= 31 and 1 <= mth <= 12):
+            continue
+        year = (int(y) + 2000 if y and len(y) == 2 else int(y)) if y else (base.year if base else None)
+        try:
+            dt = date(year, mth, d)
+            if base and not y and dt < base - timedelta(days=60):
+                dt = date(year + 1, mth, d)     # «05.01», сказанное в декабре
+            found.add(dt.isoformat())
+        except (TypeError, ValueError):
+            found.add("?")
+    if not found:
+        for stem, wd in WEEKDAY_STEMS:
+            if any(w.startswith(stem) for w in words):
+                found.add((base + timedelta(days=(wd - base.weekday() - 1) % 7 + 1)).isoformat()
+                          if base else "?")
+        if "сегодня" in words or any(w.startswith("сегодняшн") for w in words):
+            found.add(base.isoformat() if base else "?")
+        if "послезавтра" in words:
+            found.add((base + timedelta(days=2)).isoformat() if base else "?")
+    if not found:
+        return None
+    if base and found == {(base + timedelta(days=1)).isoformat()}:
+        return None                             # «на четверг», когда завтра и есть четверг
+    return found.pop() if len(found) == 1 else "?"
+
+
+def parse_message(text: str, learned: dict | None = None, base: date | None = None) -> dict:
     """Разбирает сообщение.
 
     Возвращает dict:
@@ -134,12 +174,15 @@ def parse_message(text: str, learned: dict | None = None) -> dict:
       comments:[строки без количества, похожие на пояснения]
       extra:   True, если это доп. заказ
       warn:    True, если в сообщении есть другая дата (сегодня, суббота, 13.11 …)
+    У каждой позиции day: None — на завтра, "YYYY-MM-DD" — на этот день, "?" — непонятно.
+    base — дата сообщения (по Ташкенту), от неё считаются «среда», «сегодня» и т. п.
     """
     result = {"items": [], "unknown": [], "comments": [], "extra": False, "warn": False}
     low = text.lower()
     if "доп" in low or "добав" in low or "до закаж" in low:
         result["extra"] = True
     pending_name = None          # «тимьян добавьте пожалуйста» + следующая строка «5 кг»
+    section_day = None           # строка-заголовок «На среду:» действует на строки ниже
     for raw in text.splitlines():
         line = raw.strip().strip(";").strip()
         if not line or line.startswith("@"):
@@ -147,11 +190,15 @@ def parse_message(text: str, learned: dict | None = None) -> dict:
         nline = normalize(line)
         if nline.startswith(SKIP_PREFIXES):
             continue
-        if any(w in nline for w in DATE_WORDS) or DATE_RE.search(line):
+        line_day = detect_day(line, base)
+        if line_day is not None:
             result["warn"] = True
-            if DATE_RE.search(line) and not QTY_UNIT.search(line):
-                result["comments"].append(line)      # заголовок вида «пятница 13.11.26»
-                continue
+        if not QTY_UNIT.search(line) and (line_day is not None or re.search(r"\bзавтра\b", nline)) \
+                and not parse_qty(line)[0] or (DATE_RE.search(line) and not QTY_UNIT.search(line)):
+            section_day = line_day                   # заголовок «На среду:», «пятница 13.11.26», «На завтра»
+            if line_day is not None:
+                result["comments"].append(line)
+            continue
         if len(nline.split()) > 8 and not QTY_UNIT.search(line):
             result["comments"].append(line)           # длинное пояснение, а не позиция
             continue
@@ -179,12 +226,13 @@ def parse_message(text: str, learned: dict | None = None) -> dict:
             if re.search(rf"\b{kw}", tail) and word not in note:
                 note = (note + "; " if note else "") + word
         check = any(not re.match(r"^(охл|зам|круп|свеж)", normalize(p_)) for p_ in note_parts if p_.strip())
+        day = line_day if line_day is not None else section_day
         if key:
             result["items"].append({"key": key, "qty": qty, "unit": unit, "note": note, "line": line,
-                                    "check": check})
+                                    "check": check, "day": day})
         else:
             result["unknown"].append({"line": line, "qty": qty, "unit": unit, "note": note,
-                                      "candidates": cands, "name": normalize(name)})
+                                      "candidates": cands, "name": normalize(name), "day": day})
     return result
 
 
