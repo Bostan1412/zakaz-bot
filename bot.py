@@ -136,6 +136,8 @@ class Bot:
         updates = self.tg.call("getUpdates", offset=self.st["offset"], timeout=timeout, limit=100,
                                allowed_updates=["message", "edited_message", "callback_query",
                                                 "my_chat_member"]) or []
+        if updates:
+            print(f"Событий: {len(updates)}", flush=True)
         for upd in updates:
             try:
                 self.handle(upd)
@@ -522,7 +524,11 @@ def main():
     if not token:
         sys.exit("Не задан BOT_TOKEN")
     state = load_state()
-    bot = Bot(Telegram(token), load_config(), state)
+    tg = Telegram(token)
+    me = tg.call("getMe") or {}
+    hook = (tg.call("getWebhookInfo") or {}).get("url")
+    print(f"Бот: @{me.get('username')}, вебхук: {hook or 'нет'}, offset: {state.get('offset', 0)}", flush=True)
+    bot = Bot(tg, load_config(), state)
     bot.run(once=os.environ.get("RUN_ONCE") == "1")
     save_state(state)
 
