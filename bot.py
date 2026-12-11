@@ -10,13 +10,14 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from catalog import CATEGORIES, ITEMS
 from parser import fmt_qty, normalize, parse_message
 
 TZ = timezone(timedelta(hours=5))   # Ташкент
 WEEKDAYS = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
+WEEKDAYS_ON = ["понедельник", "вторник", "среду", "четверг", "пятницу", "субботу", "воскресенье"]
 STATE_FILE = os.environ.get("STATE_FILE", "state/state.json")
 MAX_REMINDERS = 6
 
@@ -253,7 +254,10 @@ class Bot:
 
     def on_order(self, msg, edited):
         text = msg.get("text") or msg.get("caption") or ""
-        parsed = parse_message(text, self.st["learned"])
+        base = self.local(msg["date"]).date()
+        parsed = parse_message(text, self.st["learned"], base)
+        parsed["stale"] = False
+        parsed["base"] = base.isoformat()
         mid = str(msg["message_id"])
         if not parsed["items"] and not parsed["unknown"]:
             self.maybe_no_order(text, msg)
@@ -262,7 +266,7 @@ class Bot:
         if msg_day == self.st.get("day", {}).get("date"):
             self.st["day"]["order"] = True
         elif msg_day < self.local().date().isoformat() and not edited:
-            parsed["warn"] = True      # вчерашнее сообщение: дата доставки, возможно, уже прошла
+            parsed["stale"] = True     # вчерашнее сообщение: дата доставки, возможно, уже прошла
             parsed["comments"].insert(0, "(это сообщение пришло, когда бот был выключен — проверьте дату)")
         if edited and mid in self.st["orders"]:
             return self.on_edit(mid, parsed, msg)
@@ -271,17 +275,20 @@ class Bot:
         order = {"date": msg["date"], "items": parsed["items"], "sent": {}, "extra": parsed["extra"]}
         self.st["orders"][mid] = order
         report = []
-        by_cat = {}
+        groups = {}                    # (категория, день) → позиции; другой день — отдельным сообщением
         for it in parsed["items"]:
-            by_cat.setdefault(ITEMS[it["key"]][0], []).append(it)
-        for category, items in by_cat.items():
-            report.append(self.route(category, items, parsed["warn"], parsed["extra"], when, mid))
+            groups.setdefault((ITEMS[it["key"]][0], it.get("day")), []).append(it)
+        for (category, day), items in groups.items():
+            report.append(self.route(category, items, day, parsed["stale"], parsed["extra"], when, mid,
+                                     base=base))
         for u in parsed["unknown"]:
             self.ask_unknown(u, parsed, when, mid)
             report.append(f"❓ Не понял строку: «{u['line']}» — спросил отдельно")
         head = f"📥 Заказ Эмиля на {when}" + (" (доп.)" if parsed["extra"] else "")
-        if parsed["warn"]:
-            head += "\n⚠️ В сообщении есть другая дата — ничего не отправлял без вас"
+        if parsed["stale"]:
+            head += "\n⚠️ Сообщение пришло, пока бот был выключен — ничего не отправлял без вас"
+        elif any(it.get("day") for it in parsed["items"]):
+            head += "\n📅 Часть позиций на другой день — их отправлю после вашего нажатия"
         body = "\n".join(r for r in report if r)
         if parsed["comments"]:
             body += "\n\n💬 Эмиль также пишет:\n" + "\n".join(f"— {c}" for c in parsed["comments"])
@@ -305,22 +312,40 @@ class Bot:
         line = f"{ITEMS[it['key']][1]} - {fmt_qty(it['qty'], it['unit'])}"
         return line + (f" ({it['note']})" if it.get("note") else "")
 
-    def supplier_text(self, lines, extra, when, header=None, warn=False):
-        """Заголовок с датой отгрузки, например «На завтра 12.12 в Бектемир :»."""
+    @staticmethod
+    def day_words(day, base):
+        """«завтра 13.12», «среду 16.12», «сегодня 12.12»; None — если день не понять."""
+        if day is None:
+            return None
+        if day == "?":
+            return None
+        d = date.fromisoformat(day)
+        if base and d == base:
+            return f"сегодня {d:%d.%m}"
+        return f"{WEEKDAYS_ON[d.weekday()]} {d:%d.%m}"
+
+    def supplier_text(self, lines, extra, when, header=None, day=None, stale=False, base=None):
+        """Заголовок с датой отгрузки: «На завтра 12.12 в Бектемир :», «На среду 16.12 в Бектемир :»."""
         if not header:
-            if warn:      # в строках своя дата («на субботу») — завтрашнюю не пишем, чтобы не путать
+            if stale or day == "?":   # день не понять — дату не пишем, строки Эмиля идут как есть
                 header = "Заказ в Бектемир :"
             else:
-                header = ("Доп. заказ на завтра" if extra else "На завтра") + \
-                         f" {self.ship_date(when)} в Бектемир :"
+                target = f"завтра {self.ship_date(when)}" if day is None else self.day_words(day, base)
+                header = ("Доп. заказ на " if extra else "На ") + target + " в Бектемир :"
+                if not extra:
+                    header = header[0].upper() + header[1:]
         return header + "\n\n" + "\n".join(lines)
 
-    def route(self, category, items, warn, extra, when, mid, header=None, reason=None):
+    def route(self, category, items, day, stale, extra, when, mid, header=None, reason=None, base=None):
         """Отправляет сам или создаёт вопрос владельцу. Возвращает строку для отчёта."""
         cfg = self.cat(category)
         title = CATEGORIES[category]
-        lines = [self.fmt_line(it, original=warn) for it in items]
-        text = self.supplier_text(lines, extra, when, header, warn)
+        warn = stale or day is not None
+        lines = [self.fmt_line(it, original=(stale or day == "?")) for it in items]
+        text = self.supplier_text(lines, extra, when, header, day, stale, base)
+        target = self.day_words(day, base)
+        if target:
+            when = target
         sups = cfg.get("suppliers", [])
         checks = [it["line"] for it in items if it.get("check")]
         if cfg.get("mode") == "manual" or not sups or not any(s.get("chat_id") for s in sups):
@@ -330,8 +355,12 @@ class Bot:
         if cfg["mode"] == "auto" and not warn and not checks and not reason:
             self.deliver(category, 0, text, mid)
             return f"✅ {title} → {sups[0]['name']} ({len(items)} поз.)"
-        why = reason or ("⚠️ другая дата в сообщении" if warn else
+        why = reason or ("⚠️ сообщение пришло, пока бот был выключен" if stale else
+                         "📅 день не понять — проверьте дату" if day == "?" else
+                         f"📅 на {target}" if day else
                          f"⚠️ пометка: {'; '.join(checks)}" if checks else "")
+        if day and checks:
+            why += f"\n⚠️ пометка: {'; '.join(checks)}"
         self.ask_supplier(category, text, when, mid, why)
         return f"⏳ {title}: ждёт вашего выбора"
 
@@ -381,7 +410,8 @@ class Bot:
                 f"Что это? Выберите — я запомню и в следующий раз пойму сам. "
                 f"Если позиции нет в списке, нажмите «Пропустить» и закажите её вручную.")
         sent = self.notify(body, buttons)
-        self.st["pending"][pid] = {"kind": "unknown", "u": u, "warn": parsed["warn"],
+        self.st["pending"][pid] = {"kind": "unknown", "u": u, "stale": parsed.get("stale", False),
+                                   "base": parsed.get("base"),
                                    "extra": parsed["extra"], "when": when, "mid": mid, "body": body,
                                    "owner_msg": sent and sent["message_id"],
                                    "created": self.now(), "reminded": self.now(), "reminders": 0}
@@ -461,11 +491,13 @@ class Bot:
             u = p["u"]
             self.st["learned"][u["name"]] = key
             item = {"key": key, "qty": u["qty"], "unit": u["unit"], "note": u.get("note", ""),
-                    "line": u["line"], "check": False}
+                    "line": u["line"], "check": False, "day": u.get("day")}
             order = self.st["orders"].get(p["mid"])
             if order is not None:
                 order["items"].append(item)
-            rep = self.route(ITEMS[key][0], [item], p["warn"], p["extra"], p["when"], p["mid"])
+            base = date.fromisoformat(p["base"]) if p.get("base") else None
+            rep = self.route(ITEMS[key][0], [item], u.get("day"), p.get("stale", False), p["extra"],
+                             p["when"], p["mid"], base=base)
             result = f"📚 Запомнил: «{u['name']}» = {ITEMS[key][1]}\n{rep}"
         if p.get("owner_msg"):
             try:
