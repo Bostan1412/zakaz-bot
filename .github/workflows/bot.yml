@@ -1,0 +1,59 @@
+name: zakaz-bot
+
+on:
+  schedule:
+    # 16:50 по Ташкенту (11:50 UTC), воскресенье–пятница. Суббота — выходной.
+    # Запуск чуть раньше 17:00, потому что GitHub иногда стартует с опозданием;
+    # Эмилю бот пишет не раньше 17:00.
+    - cron: "50 11 * * 0-5"
+  workflow_dispatch:            # кнопка «Run workflow» для ручного запуска
+    inputs:
+      once:
+        description: "Один быстрый проход (для настройки), без работы до вечера"
+        type: boolean
+        default: true
+
+concurrency:
+  group: zakaz-bot
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write     # только чтобы GitHub не отключил расписание через 60 дней без коммитов
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Загрузить состояние
+        uses: actions/cache/restore@v4
+        with:
+          path: state
+          key: bot-state-${{ github.run_id }}
+          restore-keys: bot-state-
+
+      - run: mkdir -p state
+
+      - name: Запустить бота
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CONFIG_JSON: ${{ secrets.CONFIG_JSON }}
+          RUN_ONCE: ${{ inputs.once && '1' || '' }}
+        run: python3 bot.py
+
+      - name: Сохранить состояние
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: state
+          key: bot-state-${{ github.run_id }}
+
+      - name: Не дать GitHub отключить расписание
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/bot.yml/enable"
