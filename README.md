@@ -77,4 +77,3 @@
 - `catalog.py` — справочник позиций (собран из переписки июнь–декабрь 2026)
 - `config.example.json` — шаблон настроек
 - `.github/workflows/bot.yml` — запуск по расписанию
-# zakaz-bot
