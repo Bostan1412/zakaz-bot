@@ -1,0 +1,42 @@
+{
+  "owner_id": 0,
+  "source_chat_id": 0,
+  "emil_usernames": ["EmilKremer"],
+  "emil_ids": [],
+  "test_mode": true,
+  "reminder_minutes": 30,
+  "start_time": "17:00",
+  "nudge_minutes": 30,
+  "work_until": "21:00",
+  "hard_stop": "22:30",
+  "nudge_text": "{emil}, добрый день! Заказа на завтра {date} пока нет. Пришлите, пожалуйста 🙏",
+  "categories": {
+    "greens": {
+      "mode": "auto",
+      "suppliers": [{"name": "Nodir Temur Shoh", "chat_id": 0}]
+    },
+    "fish": {
+      "mode": "auto",
+      "suppliers": [{"name": "Seafood Import Trade", "chat_id": 0}]
+    },
+    "chicken": {
+      "mode": "rotate",
+      "suppliers": [
+        {"name": "Nafis Tovuq", "chat_id": 0},
+        {"name": "Healthy Product", "chat_id": 0}
+      ]
+    },
+    "beef": {
+      "mode": "choose",
+      "suppliers": [
+        {"name": "Inventyce (Brancho)", "chat_id": 0},
+        {"name": "Bonomeat Group", "chat_id": 0},
+        {"name": "Pro food Taminot", "chat_id": 0}
+      ]
+    },
+    "pickles": {
+      "mode": "manual",
+      "suppliers": [{"name": "Ok Zulya Baraka Biznes", "chat_id": null}]
+    }
+  }
+}
