@@ -347,7 +347,7 @@ class Bot:
         if target:
             when = target
         sups = cfg.get("suppliers", [])
-        checks = [it["line"] for it in items if it.get("check")]
+        checks = [it.get("alert") or f"⚠️ пометка: {it['line']}" for it in items if it.get("check")]
         if cfg.get("mode") == "manual" or not sups or not any(s.get("chat_id") for s in sups):
             name = sups[0]["name"] if sups else "поставщику"
             self.notify(f"{title}: группы с поставщиком нет. Перешлите {name} вручную:\n\n{text}")
@@ -358,9 +358,9 @@ class Bot:
         why = reason or ("⚠️ сообщение пришло, пока бот был выключен" if stale else
                          "📅 день не понять — проверьте дату" if day == "?" else
                          f"📅 на {target}" if day else
-                         f"⚠️ пометка: {'; '.join(checks)}" if checks else "")
+                         "\n".join(checks) if checks else "")
         if day and checks:
-            why += f"\n⚠️ пометка: {'; '.join(checks)}"
+            why += "\n" + "\n".join(checks)
         self.ask_supplier(category, text, when, mid, why)
         return f"⏳ {title}: ждёт вашего выбора"
 
