@@ -111,6 +111,9 @@ class Bot:
             day = {"date": today, "order": False, "no_order": False, "nudges": 0, "last_nudge": 0,
                    "nudge_msgs": [], "closed": False}
         self.st["day"] = day
+        if day.get("closed") and not once:
+            print("Сегодня бот уже отработал — запасной запуск не нужен", flush=True)
+            return
         work_until = self.at(self.cfg.get("work_until", "21:00"))
         hard_stop = min(self.at(self.cfg.get("hard_stop", "22:30")),
                         self.now() + self.cfg.get("max_minutes", 340) * 60)
@@ -127,9 +130,11 @@ class Bot:
             if finished and self.now() >= work_until:
                 what = "заказ раскидан" if day["order"] else "заказа сегодня нет"
                 self.notify(f"✅ На сегодня всё: {what}. Выключаюсь {self.next_start()}.")
+                day["closed"] = True
                 break
             if self.now() >= hard_stop:
                 self.shutdown_report()
+                day["closed"] = self.now() >= self.at(self.cfg.get("hard_stop", "22:30")) - 60
                 break
         self.cleanup()
 
@@ -198,7 +203,8 @@ class Bot:
         if self.st["pending"]:
             lines.append(f"❗ Без решения осталось {len(self.st['pending'])} — закажите вручную:")
             for p in self.st["pending"].values():
-                lines.append("\n" + (p.get("text") or p["u"]["line"]))
+                lines.append("\n" + (p.get("text") or (p["u"]["line"] if "u" in p else p.get("body", ""))))
+            self.st["splits"] = {}
             self.st["pending"] = {}
         self.notify("\n".join(lines))
 
@@ -348,6 +354,8 @@ class Bot:
             when = target
         sups = cfg.get("suppliers", [])
         checks = [it.get("alert") or f"⚠️ пометка: {it['line']}" for it in items if it.get("check")]
+        if cfg.get("mode") == "split" and not header and not reason:
+            return self.route_split(category, items, day, stale, extra, when, mid, base, checks)
         if cfg.get("mode") == "manual" or not sups or not any(s.get("chat_id") for s in sups):
             name = sups[0]["name"] if sups else "поставщику"
             self.notify(f"{title}: группы с поставщиком нет. Перешлите {name} вручную:\n\n{text}")
@@ -363,6 +371,188 @@ class Bot:
             why += "\n" + "\n".join(checks)
         self.ask_supplier(category, text, when, mid, why)
         return f"⏳ {title}: ждёт вашего выбора"
+
+    # ----- мясо: у каждой позиции свой поставщик, объём можно делить
+    PERCENTS = (30, 40, 50, 60, 70, 80, 90, 100)
+
+    def route_split(self, category, items, day, stale, extra, when, mid, base, checks):
+        cfg = self.cat(category)
+        sups = cfg["suppliers"]
+        fixed = {k: int(v) for k, v in cfg.get("fixed", {}).items()}   # «roast41»: 0 → всегда Inventyce
+        report = []
+        meta = {"category": category, "day": day, "stale": stale, "extra": extra, "when": when,
+                "mid": mid, "base": base.isoformat() if base else None}
+        warn = stale or day is not None
+        # позиции с постоянным поставщиком
+        by_sup = {}
+        for it in items:
+            if it["key"] in fixed:
+                by_sup.setdefault(fixed[it["key"]], []).append(it)
+        for idx, its in by_sup.items():
+            text = self.supplier_text([self.fmt_line(i, original=(stale or day == "?")) for i in its],
+                                      extra, when, None, day, stale, base)
+            if warn or any(i.get("check") for i in its):
+                why = "\n".join(c for c in checks if any(c.endswith(i["line"]) or i.get("alert") == c
+                                                          for i in its)) or "📅 другой день — проверьте"
+                self.ask_supplier(category, text, self.day_words(day, base) or when, mid, why, prefer=idx)
+                report.append(f"⏳ {ITEMS[its[0]['key']][1]}: ждёт вашего нажатия")
+            else:
+                self.deliver(category, idx, text, mid)
+                report.append(f"✅ {', '.join(ITEMS[i['key']][1] for i in its)} → {sups[idx]['name']}")
+        # остальные — делим вручную кнопками
+        rest = [it for it in items if it["key"] not in fixed]
+        if rest:
+            gid = self.new_pid()
+            group = {"meta": meta, "items": [], "left": 0}
+            self.st.setdefault("splits", {})[gid] = group
+            for it in rest:
+                prev = self.st.setdefault("last_item_supplier", {}).get(it["key"])
+                group["items"].append({"it": it, "alloc": {}, "remaining": it["qty"], "done": False,
+                                       "prev": prev})
+                group["left"] += 1
+                self.ask_split(gid, len(group["items"]) - 1)
+            report.append(f"⏳ {CATEGORIES[category]}: распределите {len(rest)} поз. по поставщикам")
+        return "\n".join(report)
+
+    def split_body(self, gid, n):
+        g = self.st["splits"][gid]
+        s = g["items"][n]
+        it, m = s["it"], g["meta"]
+        base = date.fromisoformat(m["base"]) if m.get("base") else None
+        target = self.day_words(m["day"], base) or m["when"]
+        lines = [f"{CATEGORIES[m['category']]} {ITEMS[it['key']][1]} — {fmt_qty(it['qty'], it['unit'])}"
+                 f" (заказ на {target})"]
+        if it.get("note"):
+            lines.append(f"Пометка: {it['note']}")
+        if it.get("check") or m["stale"] or m["day"] == "?":
+            lines.append(f"Как написал Эмиль: «{it['line']}»")
+        last = s.get("prev")
+        if last is not None:
+            lines.append(f"Прошлый раз: {self.supplier_name(m['category'], last)}")
+        for idx, q in s["alloc"].items():
+            lines.append(f"• {self.supplier_name(m['category'], int(idx))} — {fmt_qty(q, it['unit'])}")
+        return "\n".join(lines), last
+
+    def split_supplier_buttons(self, pid, category, last):
+        buttons, row = [], []
+        for i, sup in enumerate(self.cat(category)["suppliers"]):
+            if not sup.get("chat_id"):
+                continue
+            row.append({"text": sup["name"] + (" (прошлый)" if i == last else ""),
+                        "callback_data": f"{pid}:s{i}"})
+            if len(row) == 2:
+                buttons.append(row)
+                row = []
+        if row:
+            buttons.append(row)
+        return buttons
+
+    def ask_split(self, gid, n):
+        """Сообщение по одной позиции: сначала кому, потом сколько процентов."""
+        g = self.st["splits"][gid]
+        s = g["items"][n]
+        body, last = self.split_body(gid, n)
+        pid = self.new_pid()
+        buttons = self.split_supplier_buttons(pid, g["meta"]["category"], last)
+        buttons.append([{"text": "✖️ Пропустить позицию", "callback_data": f"{pid}:x"}])
+        sent = self.notify(body + "\n\nКому?", buttons)
+        self.st["pending"][pid] = {"kind": "split", "gid": gid, "n": n, "chosen": None, "body": body,
+                                   "owner_msg": sent and sent["message_id"],
+                                   "created": self.now(), "reminded": self.now(), "reminders": 0}
+
+    @staticmethod
+    def round_up(qty, step):
+        return float(-(-qty // step) * step) if step else qty
+
+    def on_split(self, pid, p, choice):
+        g = self.st["splits"].get(p["gid"])
+        if not g:
+            return
+        s = g["items"][p["n"]]
+        it, cat = s["it"], g["meta"]["category"]
+        step = self.cat(cat).get("round_to", 10)
+        prompt, buttons = None, None
+        if choice == "x":                                  # позицию не заказываем
+            s["remaining"] = 0
+        elif choice.startswith("s"):                       # выбран поставщик → спросить процент
+            p["chosen"] = int(choice[1:])
+            left = fmt_qty(s["remaining"], it["unit"])
+            prompt = (f"{self.supplier_name(cat, p['chosen'])}: какую долю от "
+                      f"{fmt_qty(it['qty'], it['unit'])}? (осталось {left})")
+            buttons, row = [], []
+            for pc in self.PERCENTS:
+                q = min(self.round_up(it["qty"] * pc / 100, step), s["remaining"])
+                row.append({"text": f"{pc}% · {fmt_qty(q, it['unit'])}", "callback_data": f"{pid}:p{pc}"})
+                if len(row) == 2:
+                    buttons.append(row)
+                    row = []
+            if row:
+                buttons.append(row)
+            if s["remaining"] < it["qty"]:
+                buttons.append([{"text": f"Весь остаток · {left}", "callback_data": f"{pid}:r"}])
+            buttons.append([{"text": "↩️ Другой поставщик", "callback_data": f"{pid}:b"}])
+        elif choice == "b":
+            p["chosen"] = None
+        elif choice in ("r",) or choice.startswith("p"):   # выбран процент
+            if p.get("chosen") is None:
+                return
+            q = s["remaining"] if choice == "r" else min(
+                self.round_up(it["qty"] * int(choice[1:]) / 100, step), s["remaining"])
+            key = str(p["chosen"])
+            s["alloc"][key] = s["alloc"].get(key, 0) + q
+            s["remaining"] = max(0.0, s["remaining"] - q)
+            p["chosen"] = None
+        body, last = self.split_body(p["gid"], p["n"])
+        p["body"] = body
+        if s["remaining"] <= 0:                            # позиция распределена
+            s["done"] = True
+            g["left"] -= 1
+            self.st["pending"].pop(pid, None)
+            final = body + ("\n✅ Распределено" if s["alloc"] else "\n✖️ Пропущено")
+            self.edit_owner(p.get("owner_msg"), final, None)
+            if g["left"] <= 0:
+                self.finish_split(p["gid"])
+            return
+        if prompt is None:
+            prompt = (f"Осталось {fmt_qty(s['remaining'], it['unit'])} — кому?" if s["alloc"] else "Кому?")
+            buttons = self.split_supplier_buttons(pid, cat, last)
+            buttons.append([{"text": "✖️ Остаток не заказывать" if s["alloc"] else "✖️ Пропустить позицию",
+                             "callback_data": f"{pid}:x"}])
+        self.edit_owner(p.get("owner_msg"), body + "\n\n" + prompt, buttons)
+
+    def edit_owner(self, msg_id, text, buttons):
+        if not msg_id:
+            self.notify(text, buttons)
+            return
+        params = {"chat_id": self.owner, "message_id": msg_id, "text": text}
+        if buttons:
+            params["reply_markup"] = {"inline_keyboard": buttons}
+        try:
+            self.tg.call("editMessageText", **params)
+        except Exception:
+            self.notify(text, buttons)
+
+    def finish_split(self, gid):
+        """Все позиции распределены — каждому поставщику одно сообщение со всеми его позициями."""
+        g = self.st["splits"].pop(gid)
+        m = g["meta"]
+        base = date.fromisoformat(m["base"]) if m.get("base") else None
+        per_sup = {}
+        for s in g["items"]:
+            if s["alloc"]:      # «прошлый раз» — тот, кому досталось больше всего
+                big = max(s["alloc"], key=lambda k: s["alloc"][k])
+                self.st.setdefault("last_item_supplier", {})[s["it"]["key"]] = int(big)
+            for idx, q in s["alloc"].items():
+                part = dict(s["it"], qty=q)
+                per_sup.setdefault(int(idx), []).append(part)
+        report = []
+        for idx, parts in per_sup.items():
+            lines = [self.fmt_line(i) for i in parts]
+            text = self.supplier_text(lines, m["extra"], m["when"], None, m["day"], m["stale"], base)
+            self.deliver(m["category"], idx, text, m["mid"])
+            report.append(f"• {self.supplier_name(m['category'], idx)}: {'; '.join(lines)}")
+        if report:
+            self.notify(f"✅ {CATEGORIES[m['category']]} отправлено:\n" + "\n".join(report))
 
     def ask_supplier(self, category, text, when, mid, why="", prefer=None):
         cfg = self.cat(category)
@@ -477,6 +667,9 @@ class Bot:
             self.notify("⏹ Понял, сегодня Эмилю больше не напоминаю.")
             return
         pid, _, choice = cq.get("data", "").partition(":")
+        sp = self.st["pending"].get(pid)
+        if sp and sp.get("kind") == "split":
+            return self.on_split(pid, sp, choice)
         p = self.st["pending"].pop(pid, None)
         if not p:
             return
