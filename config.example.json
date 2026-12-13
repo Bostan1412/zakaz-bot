@@ -27,7 +27,9 @@
       ]
     },
     "beef": {
-      "mode": "choose",
+      "mode": "split",
+      "fixed": {"roast41": 0},
+      "round_to": 10,
       "suppliers": [
         {"name": "Inventyce (Brancho)", "chat_id": 0},
         {"name": "Bonomeat Group", "chat_id": 0},
