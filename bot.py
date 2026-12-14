@@ -31,9 +31,10 @@ class Telegram:
         data = json.dumps(params).encode()
         req = urllib.request.Request(self.base + method, data=data,
                                      headers={"Content-Type": "application/json"})
+        wait = params.get("timeout", 0) + 20      # долгий опрос getUpdates длится до timeout секунд
         for attempt in range(3):
             try:
-                with urllib.request.urlopen(req, timeout=30) as r:
+                with urllib.request.urlopen(req, timeout=wait) as r:
                     res = json.load(r)
                 return res.get("result")
             except urllib.error.HTTPError as e:
@@ -42,7 +43,7 @@ class Telegram:
                     time.sleep(int(json.loads(body).get("parameters", {}).get("retry_after", 3)))
                     continue
                 raise RuntimeError(f"{method}: HTTP {e.code} {body}") from None
-            except urllib.error.URLError:
+            except (urllib.error.URLError, TimeoutError, ConnectionError, OSError):
                 if attempt == 2:
                     raise
                 time.sleep(2)
@@ -119,7 +120,13 @@ class Bot:
                         self.now() + self.cfg.get("max_minutes", 340) * 60)
         first = True
         while True:
-            self.poll(0 if (once or first) else 50)
+            try:
+                self.poll(0 if (once or first) else 50)
+            except Exception as e:               # сбой связи с Telegram — подождать и продолжить
+                print("Сбой связи:", repr(e), file=sys.stderr, flush=True)
+                if once:
+                    raise
+                time.sleep(10)
             first = False
             self.nudge_emil()
             self.remind()
