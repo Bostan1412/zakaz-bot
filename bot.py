@@ -115,9 +115,14 @@ class Bot:
         if day.get("closed") and not once:
             print("Сегодня бот уже отработал — запасной запуск не нужен", flush=True)
             return
+        earliest = self.at(self.cfg.get("earliest_start", "15:30"))
+        if not once and not (earliest <= self.now() < self.at(self.cfg.get("hard_stop", "22:30"))):
+            # GitHub иногда запускает расписание на часы раньше или позже — тогда просто выходим
+            print("Не рабочее время бота — выхожу без сообщений", flush=True)
+            return
         work_until = self.at(self.cfg.get("work_until", "21:00"))
         hard_stop = min(self.at(self.cfg.get("hard_stop", "22:30")),
-                        self.now() + self.cfg.get("max_minutes", 340) * 60)
+                        self.now() + self.cfg.get("max_minutes", 352) * 60)
         first = True
         while True:
             try:
@@ -205,7 +210,7 @@ class Bot:
     def shutdown_report(self):
         day = self.st["day"]
         lines = [f"🔌 Выключаюсь {self.next_start()}."]
-        if not day["order"] and not day["no_order"]:
+        if not day["order"] and not day["no_order"] and self.now() >= self.at(self.cfg.get("work_until", "21:00")):
             lines.append("❗ Эмиль так и не прислал заказ.")
         if self.st["pending"]:
             lines.append(f"❗ Без решения осталось {len(self.st['pending'])} — закажите вручную:")
